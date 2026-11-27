@@ -19,6 +19,9 @@ abstract class BaseRepository implements RepositoryInterface
     /** @var EntityFactory */
     protected $factory;
 
+    /** @var array<string, string[]> nullable column names per table */
+    private static array $nullableColumns = [];
+
     /**
      * BaseRepository constructor.
      * @param Connection $connection
@@ -97,6 +100,19 @@ abstract class BaseRepository implements RepositoryInterface
         if ($entity->getId() && !$forceInsert) {
             $id = $data['id'];
             unset($data['id']);
+
+            // toArray() leaves out null properties, so a cleared field would keep its old value.
+            // Write NULL explicitly into nullable columns whose property is null.
+            foreach ($this->getNullableColumns() as $column) {
+                if (!array_key_exists($column, $data) && $this->isNullProperty($entity, $column)) {
+                    $data[$column] = null;
+                }
+            }
+            if ($data === []) {
+                return 0;
+            }
+            $types = $this->getTypes($data);
+
             return $this->db->update($this->getTableName(), $data, ['id' => $id], $types);
         } else {
             // Remove ID from data if it's 0 (new entity)
@@ -124,6 +140,44 @@ abstract class BaseRepository implements RepositoryInterface
     public function deleteAll(): int
     {
         return $this->db->executeStatement('DELETE FROM ' . $this->getTableName());
+    }
+
+    /**
+     * Names of the nullable columns of the table (without id), read from the schema once per table.
+     *
+     * @return string[]
+     */
+    protected function getNullableColumns(): array
+    {
+        $table = $this->getTableName();
+        if (!isset(self::$nullableColumns[$table])) {
+            $columns = [];
+            foreach ($this->db->createSchemaManager()->listTableColumns($table) as $column) {
+                if (!$column->getNotnull() && strtolower($column->getName()) !== 'id') {
+                    $columns[] = $column->getName();
+                }
+            }
+            self::$nullableColumns[$table] = $columns;
+        }
+
+        return self::$nullableColumns[$table];
+    }
+
+    /**
+     * True if the entity declares the property, it is initialized and its value is null.
+     */
+    private function isNullProperty(BaseEntity $entity, string $name): bool
+    {
+        for ($class = new \ReflectionClass($entity); $class; $class = $class->getParentClass() ?: null) {
+            if ($class->hasProperty($name)) {
+                $property = $class->getProperty($name);
+                if ($property->getDeclaringClass()->getName() === $class->getName()) {
+                    return $property->isInitialized($entity) && $property->getValue($entity) === null;
+                }
+            }
+        }
+
+        return false;
     }
 
     public function getTypes(array $data)
